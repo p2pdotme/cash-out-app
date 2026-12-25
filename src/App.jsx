@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { formatUnits, isAddressEqual, parseUnits } from "viem";
-import { cashOut, finishCashOut, getQuote, network, raiseDispute } from "./cash-out.js";
+import { appealDispute, cashOut, finishCashOut, getQuote, getReport, network, raiseDispute } from "./cash-out.js";
 import { countries, payoutDetails } from "./countries.js";
 import { explain } from "./messages.js";
 import { connectWallet } from "./wallet.js";
@@ -14,10 +14,12 @@ const STEPS = [
 
 // The orders this browser remembers, for each network. An open one stays until it's finished, so the user can
 // close the page and come back. A paid one stays for 7 days, the time in which the user can report a problem.
+// A reported one stays until it's decided, and for 7 days after that.
 const KEY = `cash-outs-${network.chain.id}`;
 const WEEK = 7 * 24 * 60 * 60 * 1000;
+const isOpen = ({ id, reported, decidedAt }) => !id || (reported && !decidedAt);
 const saved = {
-  all: () => (JSON.parse(localStorage.getItem(KEY)) ?? []).filter(({ id, placedAt }) => !id || Date.now() - placedAt < WEEK),
+  all: () => (JSON.parse(localStorage.getItem(KEY)) ?? []).filter((o) => isOpen(o) || Date.now() - (o.decidedAt ?? o.placedAt) < WEEK),
   // Other tabs may have saved orders too, so this changes one order and keeps the rest.
   replace: (hash, order) => {
     const others = saved.all().filter((o) => o.hash !== hash && o.hash !== order?.hash);
@@ -155,13 +157,30 @@ export default function App() {
 
   const startOver = () => run(() => once(() => drop(order)));
 
-  const report = ({ id }) =>
+  const report = (past) =>
     run(async () => {
       const last4 = prompt("If you have a bank reference for this payment, type its last 4 digits. If not, type 0.");
       if (!last4) return;
       if (!/^\d{1,4}$/.test(last4)) throw new Error("Type up to 4 digits");
-      await raiseDispute({ walletClient, orderId: BigInt(id), last4Digits: BigInt(last4) });
-      setMessage("Reported. People will look at it.");
+      await raiseDispute({ walletClient, orderId: BigInt(past.id), last4Digits: BigInt(last4) });
+      remember(past, { status: "waiting" });
+      setMessage("Reported. People will look at it. Come back here to see what they decide.");
+    });
+
+  // What the contract says about an order's report decides how long the order stays
+  function remember({ hash }, { status }) {
+    const past = saved.all().find((o) => o.hash === hash);
+    if (!past || status === "none") return;
+    const decidedAt = ["won", "lost"].includes(status) ? (past.decidedAt ?? Date.now()) : undefined;
+    if (past.reported && decidedAt === past.decidedAt) return;
+    saved.replace(hash, { ...past, reported: true, decidedAt });
+    setOrders(saved.all());
+  }
+
+  const appeal = ({ id }) =>
+    run(async () => {
+      await appealDispute({ walletClient, orderId: BigInt(id) });
+      setMessage("Sent to the next level.");
     });
 
   if (!walletClient)
@@ -199,13 +218,13 @@ export default function App() {
         {!order.found && !busy && message && <button className="link" onClick={startOver}>Start over</button>}
         {order.found && !done && !busy && <button className="link" onClick={() => open(null)}>Back</button>}
         {done && !busy && <button onClick={() => open(null)}>Start another</button>}
-        {done && !busy && <button className="link" onClick={() => report(order)}>The money didn't arrive</button>}
+        {done && order.id && <Report {...{ order, round, busy, remember, report, appeal }} />}
         <Message text={message} />
       </Card>
     );
   }
 
-  const mine = orders.filter((o) => isAddressEqual(o.user, user));
+  const mine = orders.filter((o) => isAddressEqual(o.user, user)).sort((a, b) => b.placedAt - a.placedAt);
   const tooMuch = quote && usdc > quote.limit;
   const tooLittle = quote && quote.balance < quote.userPays;
   return (
@@ -276,7 +295,7 @@ export default function App() {
             <p key={past.hash}>
               {new Date(past.placedAt).toLocaleString()}: {past.usdc} USDC, {countries[past.currency].symbol} {past.gets}
               {past.id ? (
-                <button className="link" disabled={busy} onClick={() => report(past)}>The money didn't arrive</button>
+                <Report order={past} {...{ round, busy, remember, report, appeal }} />
               ) : (
                 <button className="link" disabled={busy} onClick={() => open(past)}>Not finished yet. Open it</button>
               )}
@@ -285,6 +304,49 @@ export default function App() {
         </section>
       )}
     </Card>
+  );
+}
+
+// For a paid order: the button to report it, or where the report stands and the button to appeal
+function Report({ order, round, busy, remember, report, appeal }) {
+  const [state, setState] = useState(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let current = true;
+    const load = () =>
+      getReport(BigInt(order.id)).then(
+        (now) => {
+          if (!current) return;
+          setState(now);
+          setFailed(false);
+          remember(order, now);
+        },
+        () => current && setFailed(true), // the next try is a minute away
+      );
+    load();
+    const repeat = setInterval(load, 60_000);
+    return () => {
+      current = false;
+      clearInterval(repeat);
+    };
+  }, [order.id, round]);
+
+  const { status, level, canAppeal, appealFrom, appealUntil } = state ?? { status: "none" };
+  const time = (date) => date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  if (status === "none" && order.reported)
+    return <span className="report">{failed ? "We can't read your report right now. We'll try again in a minute." : "Checking your report…"}</span>;
+  if (status === "none") return <button className="link" disabled={busy} onClick={() => report(order)}>The money didn't arrive</button>;
+  return (
+    <span className="report">
+      {status === "won" && "Your report was accepted, and your USDC came back."}
+      {status === "lost" && "Your report was refused. This is final."}
+      {status === "refused" && `Your report was refused. You can appeal until ${time(appealUntil)}.`}
+      {status === "waiting" && canAppeal && "Nobody has decided in time, so you can take your report to the next level."}
+      {status === "waiting" && !canAppeal && `Reported. Level ${level} of 3 is looking at it.${level === 3 ? " Its decision is final." : ""}`}
+      {status === "waiting" && !canAppeal && appealFrom && ` No decision by ${time(appealFrom)}? Then you can take it further here.`}
+      {canAppeal && <button className="link" disabled={busy} onClick={() => appeal(order)}>Take it to the next level</button>}
+    </span>
   );
 }
 

@@ -22,7 +22,7 @@ Test merchants take your order by themselves, and a cash-out finishes in under a
 
 | File | What it does | Change it? |
 |---|---|---|
-| `src/cash-out.js` | The whole cash-out: limit, price, order, payout details, status and reports | Only `TEST_NETWORK` and the network values |
+| `src/cash-out.js` | The whole cash-out: limit, price, order, payout details, status, reports and appeals | Only `TEST_NETWORK` and the network values |
 | `src/countries.js` | The payout details each country needs, tidied and checked | Remove countries you don't need |
 | `src/messages.js` | What the user reads when something goes wrong | Yes: your words, your language |
 | `src/wallet.js` | Connects a browser wallet | Yes, if you use Privy, thirdweb or another wallet service |
@@ -36,6 +36,7 @@ Already have an app? Copy `cash-out.js` and `countries.js` into it. They need `v
 - The app remembers the transaction the user signed, so a closed page never loses an order.
 - If a merchant takes the USDC and then runs out of time, the order is cancelled and the USDC comes back. After two minutes the app asks the user to confirm that refund.
 - Paid cash-outs stay on the screen for 7 days, with a button to report money that didn't arrive.
+- After a report, the app shows where it stands. If it's refused, the user can appeal there, usually within 4 hours. Tell your users to come back and look, or send them a message when `getReport` says "refused".
 
 ## Before you go live
 

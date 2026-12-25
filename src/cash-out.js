@@ -43,6 +43,9 @@ const abi = parseAbi([
   "function setSellOrderUpiWithFiat(uint256 orderId, string encryptedDetails, uint256 updatedFiatAmount)",
   "function autoCancelExpiredOrders(uint256[] orderIds)",
   "function raiseDispute(uint256 orderId, uint256 last4Digits)",
+  "function appealDispute(uint256 orderId)",
+  "function getDisputeTier(uint256 orderId) view returns (uint8 level, uint64 since, uint64 appealFrom)",
+  "function getDisputeDecision(uint256 orderId) view returns (uint8 decision, uint8 level, address decidedBy, uint64 decidedAt, uint64 appealUntil)",
   "event OrderPlaced(uint256 indexed orderId, address indexed user, address indexed merchant, uint256 amount, uint8 orderType, uint256 placedTimestamp, Order order)",
   "error NotEnoughEligibleMerchants()",
   "error CircleNotActive()",
@@ -66,6 +69,11 @@ const abi = parseAbi([
   "error CannotRaiseDisputeTwice()",
   "error DisputeAlreadySettled()",
   "error InvalidOrderStatusToRaiseDispute()",
+  "error NotDisputeUser()",
+  "error DisputeNotRaised()",
+  "error DisputeAppealNotDue()",
+  "error DisputeAppealWindowClosed()",
+  "error DisputeAtFinalTier()",
 ]);
 
 const STATUS = ["placed", "accepted", "paid", "completed", "cancelled"];
@@ -184,8 +192,49 @@ export async function getOrder(orderId) {
 // If a completed cash-out never reached the user: from 30 minutes to 7 days after placing it.
 // last4Digits comes from the bank reference, as a BigInt. It's public, so never send the whole reference. No reference? Send 0n.
 export async function raiseDispute({ walletClient, orderId, last4Digits }) {
-  return send(walletClient, { address: network.diamond, abi, functionName: "raiseDispute", args: [orderId, last4Digits] });
+  const receipt = await send(walletClient, { address: network.diamond, abi, functionName: "raiseDispute", args: [orderId, last4Digits] });
+  await until(() => getReport(orderId).then(({ status }) => status !== "none", () => false));
+  return receipt;
 }
+
+// Where the user's report stands. People decide it, on up to three levels: 1 is the circle, 2 the country, 3 P2P.
+// status: "none", "waiting" for a decision, "refused" (the user can appeal until appealUntil), "won" (the USDC came back) or "lost".
+// canAppeal: the user can take it to the next level now, because this one refused it or took too long.
+// appealFrom: when that starts, if nobody decides before. Both times are dates.
+export async function getReport(orderId) {
+  const [order, [level, , appealFrom], [, , , decidedAt, appealUntil]] = await Promise.all([
+    read("getOrdersById", [orderId]),
+    read("getDisputeTier", [orderId]),
+    read("getDisputeDecision", [orderId]),
+  ]);
+  const ended = (status) => ({ status, canAppeal: false });
+  const report = ["none", "open", "decided"][order.disputeInfo.status];
+  if (report === "none") return ended("none");
+  if (report === "decided") return ended(STATUS[order.status] === "cancelled" ? "won" : "lost");
+  const whyNot = await publicClient.simulateContract({ account: order.user, ...appealCall(orderId) }).then(
+    () => null,
+    (error) => contractError(error) ?? Promise.reject(error), // no name: the network failed, so nobody knows yet
+  );
+  if (whyNot === "DisputeAppealWindowClosed") return ended("lost"); // refused, and not appealed in time
+  const date = (seconds) => (seconds ? new Date(Number(seconds) * 1000) : null);
+  return {
+    status: decidedAt ? "refused" : "waiting",
+    level,
+    canAppeal: !whyNot,
+    appealFrom: date(appealFrom),
+    appealUntil: date(appealUntil),
+  };
+}
+
+// Takes the report to the next level. Only the wallet that placed the order can.
+export async function appealDispute({ walletClient, orderId }) {
+  const { level } = await getReport(orderId);
+  const receipt = await send(walletClient, appealCall(orderId));
+  await until(() => getReport(orderId).then((now) => now.level !== level, () => false));
+  return receipt;
+}
+
+const appealCall = (orderId) => ({ address: network.diamond, abi, functionName: "appealDispute", args: [orderId] });
 
 async function findOrder(user, hash, onSent) {
   const receipt = await publicClient.waitForTransactionReceipt({ hash }).catch(() => {
@@ -207,8 +256,13 @@ async function approve(walletClient, amount) {
   const isApproved = async () => (await publicClient.readContract({ ...usdc, functionName: "allowance", args: [user, network.diamond] })) >= amount;
   if (await isApproved()) return;
   await send(walletClient, { ...usdc, functionName: "approve", args: [network.diamond, amount] });
-  for (let i = 0; i < 10; i++, await sleep(1000)) if (await isApproved()) return; // a node can be a little behind
-  throw new Error("The approved amount is too low");
+  if (!(await until(isApproved))) throw new Error("The approved amount is too low");
+}
+
+// After a transaction, a node can be a little behind. This looks again for up to ten seconds.
+async function until(isTrue) {
+  for (let i = 0; i < 10; i++, await sleep(1000)) if (await isTrue()) return true;
+  return false;
 }
 
 // Tries the call first, so a refusal shows up with its name before the user signs anything.

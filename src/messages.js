@@ -15,6 +15,11 @@ const reasons = {
   DisputeTimeExpired: "Orders can be reported for 7 days, and this one is older.",
   CannotRaiseDisputeTwice: "You've already reported this order.",
   DisputeAlreadySettled: "This report has already been decided.",
+  DisputeNotRaised: "This report has already been decided.",
+  DisputeAppealNotDue: "You can't appeal yet. People are still looking at your report.",
+  DisputeAppealWindowClosed: "The time to appeal is over.",
+  DisputeAtFinalTier: "This is the last level, so its decision is final.",
+  NotDisputeUser: "Only the wallet that placed this order can appeal.",
 };
 
 // The reasons in cash-out.js
