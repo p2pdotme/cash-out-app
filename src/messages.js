@@ -19,6 +19,7 @@ const reasons = {
   DisputeAppealNotDue: "You can't appeal yet. People are still looking at your report.",
   DisputeAppealWindowClosed: "The time to appeal is over.",
   DisputeAtFinalTier: "This is the last level, so its decision is final.",
+  OrderInsuranceClaimSettled: "You've already been paid back for this order.",
   NotDisputeUser: "Only the wallet that placed this order can appeal.",
 };
 
