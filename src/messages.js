@@ -3,6 +3,7 @@ import { contractError, network } from "./cash-out.js";
 
 // The contract's own reasons
 const reasons = {
+  InvalidOrderAmount: "Type an amount above zero.",
   SellOrderAmountExceedsLimit: "That's more than you can cash out in one order.",
   SellOrderAmountLimitExceeded: "You've reached today's cash-out amount. Try a smaller amount, or try again tomorrow.",
   DailySellOrderPlacementLimitExceeded: "You've reached today's number of orders. Try again tomorrow.",
@@ -27,6 +28,8 @@ const errors = {
   "The subgraph didn't answer": "We can't look for merchants right now. Try again in a minute.",
   "The approved amount is too low": "Your wallet approved less than this order needs. Press Continue and approve the full amount.",
   "Not enough USDC": "There isn't enough USDC in your wallet for this order.",
+  "The payout details are missing": "Your payout details are missing. Start a new cash-out and type them again.",
+  "A cash-out is already running": "You have a cash-out running in another tab. Finish it there first.",
   "The transaction failed": "The transaction didn't go through. Try again.",
 };
 

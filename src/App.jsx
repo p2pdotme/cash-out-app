@@ -89,6 +89,15 @@ export default function App() {
     setRound((n) => n + 1); // a new quote
   }
 
+  // One tab at a time sees a cash-out through, so the user never signs for the same one twice
+  function once(action) {
+    if (!navigator.locks) return action(); // browsers have it on https and localhost only
+    return navigator.locks.request(`${KEY}-${user}`, { ifAvailable: true }, (lock) => {
+      if (!lock) throw new Error("A cash-out is already running");
+      return action();
+    });
+  }
+
   function save(before, after) {
     saved.replace(before?.hash, after);
     setOrders(saved.all());
@@ -139,10 +148,12 @@ export default function App() {
       const { userGets } = quote;
       const details = payoutDetails(currency, values);
       const placed = { user, currency, usdc: formatUnits(usdc, 6), gets: show(userGets), details, placedAt: Date.now() };
-      return follow((rest) => cashOut({ currency, usdc, userGets, ...rest }), placed);
+      return once(() => follow((rest) => cashOut({ currency, usdc, userGets, ...rest }), placed));
     });
 
-  const resume = () => run(() => follow((rest) => finishCashOut({ hash: order.hash, ...rest }), order));
+  const resume = () => run(() => once(() => follow((rest) => finishCashOut({ hash: order.hash, ...rest }), order)));
+
+  const startOver = () => run(() => once(() => drop(order)));
 
   const report = ({ id }) =>
     run(async () => {
@@ -185,7 +196,7 @@ export default function App() {
           <p>The merchant ran out of time, so this order gets cancelled and your USDC comes back. If your wallet asks you to confirm, that's the refund.</p>
         )}
         {!done && !busy && <button onClick={resume}>Continue</button>}
-        {!order.found && !busy && message && <button className="link" onClick={() => drop(order)}>Start over</button>}
+        {!order.found && !busy && message && <button className="link" onClick={startOver}>Start over</button>}
         {order.found && !done && !busy && <button className="link" onClick={() => open(null)}>Back</button>}
         {done && !busy && <button onClick={() => open(null)}>Start another</button>}
         {done && !busy && <button className="link" onClick={() => report(order)}>The money didn't arrive</button>}
