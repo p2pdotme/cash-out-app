@@ -88,12 +88,14 @@ export async function getQuote({ user, currency, usdc }) {
   return { limit, balance, fee, userPays: usdc + fee, userGets: (usdc * price.sellPrice) / 1_000_000n };
 }
 
+const hasText = (value) => typeof value === "string" && value.trim() !== "";
+
 // Places the order and sees it through until the user is paid. Returns the finished order.
 // userGets: the amount from the quote you showed. The user gets exactly that, or nothing is placed.
 // onSent(hash): save the hash, so you can finish the order if the app closes.
 // onStatus(status): "placed", "accepted", "paid", then "completed". "expired" means a refund is on its way.
 export async function cashOut({ walletClient, currency, usdc, userGets = 0n, payoutDetails, onSent = (hash) => {}, onStatus = (status) => {} }) {
-  if (!payoutDetails) throw new Error("The payout details are missing"); // before anything is placed
+  if (!hasText(payoutDetails)) throw new Error("The payout details are missing"); // before anything is placed
   const user = walletClient.account.address;
   const { balance, userPays } = await getQuote({ user, currency, usdc });
   if (balance < userPays) throw new Error("Not enough USDC");
@@ -143,7 +145,7 @@ export async function finishCashOut({ walletClient, hash, payoutDetails, onSent 
       }
     } else if (order.expired && !detailsSent) {
       throw new Error("Order expired"); // the USDC never left the wallet
-    } else if (!payoutDetails && status !== "paid") {
+    } else if (!hasText(payoutDetails) && status !== "paid") {
       throw new Error("The payout details are missing"); // before the user signs anything more
     } else if (status === "placed" && !approved && order.usdcToPay > 0n) {
       await approve(walletClient, order.usdcToPay); // while a merchant is found, which takes up to 3 minutes
