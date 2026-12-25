@@ -92,7 +92,7 @@ export async function getQuote({ user, currency, usdc }) {
 // userGets: the amount from the quote you showed. The user gets exactly that, or nothing is placed.
 // onSent(hash): save the hash, so you can finish the order if the app closes.
 // onStatus(status): "placed", "accepted", "paid", then "completed". "expired" means a refund is on its way.
-export async function cashOut({ walletClient, currency, usdc, userGets = 0n, payoutDetails, onSent = () => {}, onStatus = () => {} }) {
+export async function cashOut({ walletClient, currency, usdc, userGets = 0n, payoutDetails, onSent = (hash) => {}, onStatus = (status) => {} }) {
   const user = walletClient.account.address;
   const { balance, userPays } = await getQuote({ user, currency, usdc });
   if (balance < userPays) throw new Error("Not enough USDC");
@@ -115,7 +115,7 @@ export async function cashOut({ walletClient, currency, usdc, userGets = 0n, pay
 }
 
 // Takes an order from wherever it stands to paid. Also use it when the user comes back to an unfinished one.
-export async function finishCashOut({ walletClient, hash, payoutDetails, onSent = () => {}, onStatus = () => {} }) {
+export async function finishCashOut({ walletClient, hash, payoutDetails, onSent = (hash) => {}, onStatus = (status) => {} }) {
   const orderId = await findOrder(walletClient.account.address, hash, onSent);
   let status, approved, detailsSent, cancelled, expiredAt;
   for (let misses = 0; ; await sleep(2000)) {
