@@ -12,12 +12,18 @@ const STEPS = [
   ["completed", "Paid", "Check your bank or wallet app."],
 ];
 
-// The order stays in this browser until it's finished, so the user can close the page and come back.
-const saved = {
-  get: () => JSON.parse(localStorage.getItem("cash-out") ?? "null"),
-  set: (order) => localStorage.setItem("cash-out", JSON.stringify(order)),
-  clear: () => localStorage.removeItem("cash-out"),
+// What this browser remembers, for each network. The open order stays until it's finished, so the user can
+// close the page and come back. Paid ones stay for 7 days, the time in which the user can report a problem.
+const store = (name, empty) => {
+  const key = `${name}-${network.chain.id}`;
+  return {
+    get: () => JSON.parse(localStorage.getItem(key)) ?? empty,
+    set: (value) => localStorage.setItem(key, JSON.stringify(value)),
+  };
 };
+const openOrder = store("cash-out", null);
+const paidOrders = store("paid-cash-outs", []);
+const WEEK = 7 * 24 * 60 * 60 * 1000;
 
 const show = (amount, digits = 2) => Number(formatUnits(amount, 6)).toLocaleString(undefined, { maximumFractionDigits: digits });
 
@@ -31,8 +37,10 @@ export default function App() {
   const [amount, setAmount] = useState("20");
   const [values, setValues] = useState([]);
   const [quote, setQuote] = useState(null);
-  const [order, setOrder] = useState(saved.get);
+  const [order, setOrder] = useState(openOrder.get);
+  const [paid, setPaid] = useState(paidOrders.get);
   const [status, setStatus] = useState(null);
+  const [round, setRound] = useState(0);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
 
@@ -57,7 +65,7 @@ export default function App() {
       clearTimeout(wait);
       clearInterval(repeat);
     };
-  }, [user, currency, usdc, status]);
+  }, [user, currency, usdc, round]);
 
   async function run(action) {
     setBusy(true);
@@ -66,39 +74,57 @@ export default function App() {
       await action();
     } catch (error) {
       setMessage(explain(error));
-      if (error.message === "Order cancelled") finished();
+      if (["Order cancelled", "Order expired", "No order was placed"].includes(error.message)) close();
     }
     setBusy(false);
+    setRound((n) => n + 1); // a new quote
   }
 
-  function finished() {
-    saved.clear();
+  function close() {
+    openOrder.set(null);
     setOrder(null);
     setStatus(null);
   }
 
   const connect = () => run(async () => setWalletClient(await connectWallet()));
 
+  // From a transaction the user signed to a paid order
+  async function follow(cashOutOrFinish, placed) {
+    const update = (news) => {
+      placed = { ...placed, ...news };
+      openOrder.set(placed);
+      setOrder(placed);
+    };
+    const onSent = (hash) => update({ hash });
+    const onStatus = (now) => {
+      if (!placed.found) update({ found: true }); // from here on, there's an order to look after
+      setStatus(now);
+    };
+    const { orderId } = await cashOutOrFinish({ walletClient, payoutDetails: placed.details, onSent, onStatus });
+    const { details, ...done } = { ...placed, id: orderId.toString() }; // the payout details aren't needed any more
+    const recent = [done, ...paidOrders.get()].filter(({ placedAt }) => Date.now() - placedAt < WEEK);
+    paidOrders.set(recent);
+    setPaid(recent);
+    openOrder.set(null);
+    setOrder(done);
+  }
+
   const start = () =>
-    run(async () => {
+    run(() => {
+      const { userGets } = quote;
       const details = payoutDetails(currency, values);
-      const onPlaced = (id) => {
-        const placed = { id: id.toString(), user, currency, usdc: amount, details };
-        saved.set(placed);
-        setOrder(placed);
-      };
-      await cashOut({ walletClient, currency, usdc, payoutDetails: details, onPlaced, onStatus: setStatus });
+      const placed = { user, currency, usdc: amount, gets: show(userGets), details, placedAt: Date.now() };
+      return follow((rest) => cashOut({ currency, usdc, userGets, ...rest }), placed);
     });
 
-  const resume = () =>
-    run(() => finishCashOut({ walletClient, orderId: BigInt(order.id), payoutDetails: order.details, onStatus: setStatus }));
+  const resume = () => run(() => follow((rest) => finishCashOut({ hash: order.hash, ...rest }), order));
 
-  const report = () =>
+  const report = ({ id }) =>
     run(async () => {
       const last4 = prompt("If you have a bank reference for this payment, type its last 4 digits. If not, type 0.");
       if (!last4) return;
       if (!/^\d{1,4}$/.test(last4)) throw new Error("Type up to 4 digits");
-      await raiseDispute({ walletClient, orderId: BigInt(order.id), last4Digits: BigInt(last4) });
+      await raiseDispute({ walletClient, orderId: BigInt(id), last4Digits: BigInt(last4) });
       setMessage("Reported. People will look at it.");
     });
 
@@ -112,14 +138,18 @@ export default function App() {
       </Card>
     );
 
+  const isMine = (placed) => placed.user.toLowerCase() === user.toLowerCase();
+
   if (order) {
     const now = STEPS.findIndex(([name]) => name === status);
     const done = status === "completed";
+    const { name, symbol } = countries[order.currency];
     return (
       <Card>
         <p>
-          Order {order.id}: {order.usdc} USDC to {countries[order.currency].name}
+          {order.usdc} USDC to {name}: {done ? "you got" : "you get"} {symbol} {order.gets}
         </p>
+        {order.details && <p className="details">To: {order.details.split("|").filter(Boolean).join(", ")}</p>}
         <ol className="steps">
           {STEPS.map(([name, title, text], i) => (
             <li key={name} className={i < now || done ? "done" : i === now ? "now" : ""}>
@@ -128,10 +158,14 @@ export default function App() {
             </li>
           ))}
         </ol>
-        {order.user !== user && <p>This order belongs to another wallet: {order.user}. Switch to it, then reload this page.</p>}
-        {!done && !busy && order.user === user && <button onClick={resume}>Continue</button>}
-        {done && <button onClick={finished}>Start another</button>}
-        {done && !busy && <button className="link" onClick={report}>The money didn't arrive</button>}
+        {status === "expired" && (
+          <p>The merchant ran out of time, so this order gets cancelled and your USDC comes back. If your wallet asks you to confirm, that's the refund.</p>
+        )}
+        {!isMine(order) && <p>This order belongs to another wallet: {order.user}. Switch to it, then reload this page.</p>}
+        {!done && !busy && isMine(order) && <button onClick={resume}>Continue</button>}
+        {!order.found && !busy && message && <button className="link" onClick={close}>Start over</button>}
+        {done && !busy && <button onClick={close}>Start another</button>}
+        {done && !busy && <button className="link" onClick={() => report(order)}>The money didn't arrive</button>}
         <Message text={message} />
       </Card>
     );
@@ -168,7 +202,7 @@ export default function App() {
         <p className="quote">
           {quote ? (
             <>
-              You get about <b>{country.symbol} {show(quote.userGets)}</b>
+              You get <b>{country.symbol} {show(quote.userGets)}</b>
               <br />
               {quote.fee > 0n && <>Small-order fee: {show(quote.fee)} USDC. </>}
               You have {show(quote.balance)} USDC. Limit per order: {show(quote.limit)} USDC.
@@ -200,6 +234,17 @@ export default function App() {
         </button>
         <Message text={message} />
       </form>
+      {paid.some(isMine) && (
+        <section>
+          <h2>Your last 7 days</h2>
+          {paid.filter(isMine).map((past) => (
+            <p key={past.id}>
+              {new Date(past.placedAt).toLocaleString()}: {past.usdc} USDC, {countries[past.currency].symbol} {past.gets}
+              <button className="link" disabled={busy} onClick={() => report(past)}>The money didn't arrive</button>
+            </p>
+          ))}
+        </section>
+      )}
     </Card>
   );
 }

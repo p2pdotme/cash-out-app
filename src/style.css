@@ -35,3 +35,6 @@ a { color: var(--main); }
 .steps .now, .steps .done { opacity: 1; }
 .steps .now::before, .steps .done::before { background: var(--main); }
 .steps span { display: block; }
+.details { overflow-wrap: anywhere; }
+h2 { font-size: 1.1rem; margin: 2rem 0 0.5rem; }
+section button.link { display: block; width: auto; margin: 0; padding: 0; }

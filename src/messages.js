@@ -1,26 +1,42 @@
 // messages.js: what the user reads when something goes wrong.
-import { contractError } from "./cash-out.js";
+import { contractError, network } from "./cash-out.js";
 
-const messages = {
+// The contract's own reasons
+const reasons = {
   SellOrderAmountExceedsLimit: "That's more than you can cash out in one order.",
   SellOrderAmountLimitExceeded: "You've reached today's cash-out amount. Try a smaller amount, or try again tomorrow.",
   DailySellOrderPlacementLimitExceeded: "You've reached today's number of orders. Try again tomorrow.",
   UserYearlyVolumeLimitExceeded: "You've reached this year's amount for this currency.",
   FiatAmountBelowMinimum: "That amount is too small for this country.",
+  SlippageExceeded: "The price just changed. Check the new amount and try again.",
   ExchangeNotOperational: "Cash-outs are paused right now. Try again later.",
-  OrderExpired: "This order ran out of time, so it was cancelled. Your USDC is still in your wallet.",
   DisputeTimeNotReached: "You can report this from 30 minutes after placing the order.",
   DisputeTimeExpired: "Orders can be reported for 7 days, and this one is older.",
   CannotRaiseDisputeTwice: "You've already reported this order.",
+  DisputeAlreadySettled: "This report has already been decided.",
+};
+
+// The reasons in cash-out.js
+const notFinished = "This cash-out wasn't finished, and your USDC is in your wallet. You can try again.";
+const errors = {
+  "Order cancelled": notFinished,
+  "Order expired": notFinished,
+  "No order was placed": "The order wasn't placed, and your USDC is in your wallet. You can try again.",
+  "The order isn't confirmed yet": "The network hasn't confirmed your order yet. Wait a moment, then press Continue.",
+  "No merchant is free right now": "No merchant is free right now. Try again in a few minutes.",
+  "The subgraph didn't answer": "We can't look for merchants right now. Try again in a minute.",
+  "The approved amount is too low": "Your wallet approved less than this order needs. Press Continue and approve the full amount.",
+  "Not enough USDC": "There isn't enough USDC in your wallet for this order.",
+  "The transaction failed": "The transaction didn't go through. Try again.",
 };
 
 export function explain(error) {
-  const reason = contractError(error);
-  if (messages[reason]) return messages[reason];
-  if (error.walk?.((e) => e.name === "UserRejectedRequestError") || error.code === 4001) return "You cancelled it in your wallet.";
-  if (error.message === "Order cancelled") return "No merchant finished this order in time, so it was cancelled. Your USDC is in your wallet. You can try again.";
-  if (error.message === "No merchant is free right now") return "No merchant is free right now. Try again in a few minutes.";
-  if (error.message === "Timed out waiting for the order") return "This is taking longer than usual. Your order is still open: press Continue to keep waiting.";
-  if (/insufficient funds/i.test(error.message)) return "Your wallet needs a little ETH on Base to pay for gas.";
+  const is = (name) => error.name === name || Boolean(error.walk?.((e) => e.name === name));
+  if (reasons[contractError(error)]) return reasons[contractError(error)];
+  if (errors[error.message]) return errors[error.message];
+  if (is("UserRejectedRequestError") || error.code === 4001) return "You cancelled it in your wallet.";
+  if (is("ChainMismatchError")) return `Switch your wallet to ${network.chain.name} and try again.`;
+  if (is("HttpRequestError") || is("TimeoutError")) return "The network isn't answering. Try again in a moment.";
+  if (/insufficient funds/i.test(error.message)) return `Your wallet needs a little ETH on ${network.chain.name} to pay for gas.`;
   return error.shortMessage ?? error.message;
 }

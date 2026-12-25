@@ -1,6 +1,7 @@
 // cash-out.js: turns a user's USDC on Base into money in their local bank or wallet app.
 // npm install viem @noble/curves @noble/ciphers @noble/hashes
-import { concat, createPublicClient, erc20Abi, hexToBytes, http, keccak256, parseAbi, parseEventLogs, stringToBytes, stringToHex, toHex } from "viem";
+// MIT licence, by P2P.me. Copy it into your app: https://docs.p2p.foundation/for-builders/cash-out-quickstart
+import { concat, createPublicClient, erc20Abi, hexToBytes, http, isAddressEqual, keccak256, parseAbi, parseEventLogs, stringToBytes, stringToHex, toHex } from "viem";
 import { generatePrivateKey, privateKeyToAccount, sign } from "viem/accounts";
 import { base, baseSepolia } from "viem/chains";
 import { cbc } from "@noble/ciphers/aes.js";
@@ -37,8 +38,10 @@ const abi = parseAbi([
   "function getSmallOrderFixedFeeSell(bytes32 currency) view returns (uint256)",
   "function getOrdersById(uint256 orderId) view returns (Order)",
   "function getAdditionalOrderDetails(uint256 orderId) view returns (Details)",
+  "function isOrderExpired(uint256 orderId) view returns (bool)",
   "function placeOrder(string pubKey, uint256 amount, address recipient, uint8 orderType, string userUpi, string userPubKey, bytes32 currency, uint256 preferredPaymentChannelConfigId, uint256 circleId, uint256 fiatAmountLimit)",
   "function setSellOrderUpiWithFiat(uint256 orderId, string encryptedDetails, uint256 updatedFiatAmount)",
+  "function autoCancelExpiredOrders(uint256[] orderIds)",
   "function raiseDispute(uint256 orderId, uint256 last4Digits)",
   "event OrderPlaced(uint256 indexed orderId, address indexed user, address indexed merchant, uint256 amount, uint8 orderType, uint256 placedTimestamp, Order order)",
   "error NotEnoughEligibleMerchants()",
@@ -51,7 +54,9 @@ const abi = parseAbi([
   "error SlippageExceeded(uint256 expected, uint256 actual)",
   "error CurrencyNotSupported()",
   "error InvalidOrderAmount()",
-  "error InvalidOrderAmountToCoverFee()",
+  "error InvalidInput()",
+  "error CurrencyMismatch()",
+  "error NotAuthorized()",
   "error ExchangeNotOperational()",
   "error OrderExpired()",
   "error OrderAlreadyPaid()",
@@ -59,11 +64,13 @@ const abi = parseAbi([
   "error DisputeTimeNotReached()",
   "error DisputeTimeExpired()",
   "error CannotRaiseDisputeTwice()",
+  "error DisputeAlreadySettled()",
   "error InvalidOrderStatusToRaiseDispute()",
 ]);
 
 const STATUS = ["placed", "accepted", "paid", "completed", "cancelled"];
-const publicClient = createPublicClient({ chain: network.chain, transport: http(network.rpc) });
+const publicClient = createPublicClient({ chain: network.chain, transport: http(network.rpc), batch: { multicall: true } });
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const bytes32 = (currency) => stringToHex(currency, { size: 32 });
 const read = (functionName, args) => publicClient.readContract({ address: network.diamond, abi, functionName, args });
 
@@ -81,79 +88,132 @@ export async function getQuote({ user, currency, usdc }) {
   return { limit, balance, fee, userPays: usdc + fee, userGets: (usdc * price.sellPrice) / 1_000_000n };
 }
 
-// Places the order and sees it through until the user is paid.
-// onPlaced(orderId): save the ID, so you can finish the order if the app closes.
-// onStatus(status): "placed", "accepted", "paid", then "completed", to show the user where it stands.
-export async function cashOut({ walletClient, currency, usdc, payoutDetails, onPlaced, onStatus }) {
+// Places the order and sees it through until the user is paid. Returns the finished order.
+// userGets: the amount from the quote you showed. The user gets exactly that, or nothing is placed.
+// onSent(hash): save the hash, so you can finish the order if the app closes.
+// onStatus(status): "placed", "accepted", "paid", then "completed". "expired" means a refund is on its way.
+export async function cashOut({ walletClient, currency, usdc, userGets = 0n, payoutDetails, onSent = () => {}, onStatus = () => {} }) {
   const user = walletClient.account.address;
   const { balance, userPays } = await getQuote({ user, currency, usdc });
   if (balance < userPays) throw new Error("Not enough USDC");
 
   const userPublicKey = privateKeyToAccount(messageKey()).publicKey.slice(4);
-  let order;
+  let hash;
   for (const circleId of await pickCircles(currency)) {
     try {
-      // 1 = cash-out, 0n = at the live price
-      const args = ["", usdc, user, 1, "", userPublicKey, bytes32(currency), 0n, circleId, 0n];
-      order = await publicClient.simulateContract({ account: walletClient.account, address: network.diamond, abi, functionName: "placeOrder", args });
+      // 1 = cash-out
+      const args = ["", usdc, user, 1, "", userPublicKey, bytes32(currency), 0n, circleId, userGets];
+      hash = await write(walletClient, { address: network.diamond, abi, functionName: "placeOrder", args });
       break;
     } catch (error) {
       if (!["NotEnoughEligibleMerchants", "CircleNotActive"].includes(contractError(error))) throw error;
     }
   }
-  if (!order) throw new Error("No merchant is free right now");
-
-  const receipt = await send(walletClient, order.request);
-  const [placed] = parseEventLogs({ abi, eventName: "OrderPlaced", logs: receipt.logs });
-  onPlaced?.(placed.args.orderId);
-  return finishCashOut({ walletClient, orderId: placed.args.orderId, payoutDetails, onStatus });
+  if (!hash) throw new Error("No merchant is free right now");
+  onSent(hash);
+  return finishCashOut({ walletClient, hash, payoutDetails, onSent, onStatus });
 }
 
 // Takes an order from wherever it stands to paid. Also use it when the user comes back to an unfinished one.
-export async function finishCashOut({ walletClient, orderId, payoutDetails, onStatus }) {
-  const waitUntil = (isReady, minutes) => waitForOrder(orderId, isReady, minutes, onStatus);
-  let order = await waitUntil((o) => o.usdcToPay > 0n);
-  if (order.status === "placed" || order.status === "accepted") {
-    await send(walletClient, { address: network.usdc, abi: erc20Abi, functionName: "approve", args: [network.diamond, order.usdcToPay] });
-    order = await waitUntil((o) => o.status !== "placed"); // a merchant has 3 minutes to accept
+export async function finishCashOut({ walletClient, hash, payoutDetails, onSent = () => {}, onStatus = () => {} }) {
+  const orderId = await findOrder(walletClient.account.address, hash, onSent);
+  let status, approved, detailsSent, cancelled, expiredAt;
+  for (let misses = 0; ; await sleep(2000)) {
+    let order;
+    try {
+      order = await getOrder(orderId);
+      misses = 0;
+    } catch (error) {
+      if (++misses > 15) throw error; // a node can miss a request, so ask again
+      continue;
+    }
+    const now = order.expired && order.status === "paid" ? "expired" : order.status;
+    if (now !== status) onStatus((status = now));
+
+    if (status === "completed") return order;
+    if (status === "cancelled") throw new Error("Order cancelled");
+    if (status === "expired") {
+      // The merchant ran out of time, so the USDC comes back as soon as someone cancels the order.
+      // P2P often does that within a minute. Anyone can, so after two minutes the user does.
+      expiredAt ??= Date.now();
+      if (!cancelled && Date.now() - expiredAt > 120_000) {
+        await send(walletClient, { address: network.diamond, abi, functionName: "autoCancelExpiredOrders", args: [[orderId]] });
+        cancelled = true;
+      }
+    } else if (order.expired && !detailsSent) {
+      throw new Error("Order expired"); // the USDC never left the wallet
+    } else if (status === "placed" && !approved && order.usdcToPay > 0n) {
+      await approve(walletClient, order.usdcToPay); // while a merchant is found, which takes up to 3 minutes
+      approved = true;
+    } else if (status === "accepted" && !detailsSent) {
+      await approve(walletClient, order.usdcToPay); // asks nothing if it's already approved
+      const encrypted = await encryptFor(order.merchantPublicKey, payoutDetails);
+      try {
+        // The USDC leaves the wallet here. The user has 5 minutes for this step, then the merchant has 10 to pay.
+        await send(walletClient, { address: network.diamond, abi, functionName: "setSellOrderUpiWithFiat", args: [orderId, encrypted, 0n] });
+        detailsSent = true;
+      } catch (error) {
+        // The order moved on meanwhile, so read it again
+        if (!["OrderExpired", "OrderAlreadyPaid", "OrderStatusInvalid"].includes(contractError(error))) throw error;
+      }
+    }
   }
-  if (order.status === "accepted") {
-    const encrypted = await encryptFor(order.merchantPublicKey, payoutDetails);
-    // The USDC leaves the wallet here. You have 5 minutes for this step.
-    await send(walletClient, { address: network.diamond, abi, functionName: "setSellOrderUpiWithFiat", args: [orderId, encrypted, 0n] });
-  }
-  return waitUntil((o) => o.status === "completed", 15); // the merchant has 10 minutes to pay
 }
 
 export async function getOrder(orderId) {
-  const [order, details] = await Promise.all([read("getOrdersById", [orderId]), read("getAdditionalOrderDetails", [orderId])]);
-  return { orderId, status: STATUS[order.status], usdcToPay: details.actualUsdtAmount, userGets: details.actualFiatAmount, merchantPublicKey: order.pubkey };
-}
-
-async function waitForOrder(orderId, isReady, minutes = 10, onStatus) {
-  const deadline = Date.now() + minutes * 60_000;
-  while (Date.now() < deadline) {
-    const order = await getOrder(orderId).catch(() => null); // a node can miss a request, so ask again
-    if (order?.status === "cancelled") throw new Error("Order cancelled");
-    if (order) onStatus?.(order.status);
-    if (order && isReady(order)) return order;
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-  }
-  throw new Error("Timed out waiting for the order");
+  const [order, details, expired] = await Promise.all([
+    read("getOrdersById", [orderId]),
+    read("getAdditionalOrderDetails", [orderId]),
+    read("isOrderExpired", [orderId]),
+  ]);
+  return {
+    orderId,
+    status: STATUS[order.status],
+    expired: order.status < 3 && expired,
+    usdcToPay: details.actualUsdtAmount,
+    userGets: details.actualFiatAmount,
+    merchantPublicKey: order.pubkey,
+  };
 }
 
 // If a completed cash-out never reached the user: from 30 minutes to 7 days after placing it.
 // last4Digits comes from the bank reference, as a BigInt. It's public, so never send the whole reference. No reference? Send 0n.
 export async function raiseDispute({ walletClient, orderId, last4Digits }) {
-  const { request } = await publicClient.simulateContract({
-    account: walletClient.account, address: network.diamond, abi, functionName: "raiseDispute", args: [orderId, last4Digits],
+  return send(walletClient, { address: network.diamond, abi, functionName: "raiseDispute", args: [orderId, last4Digits] });
+}
+
+async function findOrder(user, hash, onSent) {
+  const receipt = await publicClient.waitForTransactionReceipt({ hash }).catch(() => {
+    throw new Error("The order isn't confirmed yet");
   });
-  return send(walletClient, request);
+  if (receipt.transactionHash !== hash) onSent(receipt.transactionHash); // the user sped it up in their wallet
+  const order = parseEventLogs({ abi, eventName: "OrderPlaced", logs: receipt.logs }).find(
+    (log) => isAddressEqual(log.address, network.diamond) && isAddressEqual(log.args.user, user),
+  );
+  if (!order) throw new Error("No order was placed");
+  return order.args.orderId;
+}
+
+// Lets the protocol take the exact amount. If it can't take it later, the order is cancelled, so this checks first.
+async function approve(walletClient, amount) {
+  const user = walletClient.account.address;
+  const usdc = { address: network.usdc, abi: erc20Abi };
+  if ((await publicClient.readContract({ ...usdc, functionName: "balanceOf", args: [user] })) < amount) throw new Error("Not enough USDC");
+  const isApproved = async () => (await publicClient.readContract({ ...usdc, functionName: "allowance", args: [user, network.diamond] })) >= amount;
+  if (await isApproved()) return;
+  await send(walletClient, { ...usdc, functionName: "approve", args: [network.diamond, amount] });
+  for (let i = 0; i < 10; i++, await sleep(1000)) if (await isApproved()) return; // a node can be a little behind
+  throw new Error("The approved amount is too low");
+}
+
+// Tries the call first, so a refusal shows up with its name before the user signs anything.
+async function write(walletClient, request) {
+  await publicClient.simulateContract({ account: walletClient.account, ...request });
+  return walletClient.writeContract({ account: walletClient.account, chain: network.chain, ...request });
 }
 
 async function send(walletClient, request) {
-  const hash = await walletClient.writeContract({ account: walletClient.account, chain: network.chain, ...request });
-  const receipt = await publicClient.waitForTransactionReceipt({ hash });
+  const receipt = await publicClient.waitForTransactionReceipt({ hash: await write(walletClient, request) });
   if (receipt.status !== "success") throw new Error("The transaction failed");
   return receipt;
 }
@@ -170,15 +230,16 @@ async function pickCircles(currency) {
       circleId metrics { circleScore circleStatus scoreState { availableMerchantsCount } }
     }
   }`;
-  const response = await fetch(network.subgraph, {
+  const answer = await fetch(network.subgraph, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ query, variables: { currency: bytes32(currency) } }),
-  });
-  const { data } = await response.json();
-  if (!data) throw new Error("The subgraph didn't answer");
+  })
+    .then((response) => response.json())
+    .catch(() => null);
+  if (!answer?.data) throw new Error("The subgraph didn't answer");
 
-  const circles = data.circles.map(({ circleId, metrics }) => {
+  const circles = answer.data.circles.map(({ circleId, metrics }) => {
     const score = Number(metrics.circleScore) || 0.01;
     const quality = { active: score, bootstrap: Math.min(score, 25), paused: score * 0.3 }[metrics.circleStatus];
     return { id: BigInt(circleId), status: metrics.circleStatus, weight: quality * Number(metrics.scoreState.availableMerchantsCount) };
