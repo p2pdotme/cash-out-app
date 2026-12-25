@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { formatUnits, parseUnits } from "viem";
+import { formatUnits, isAddressEqual, parseUnits } from "viem";
 import { cashOut, finishCashOut, getQuote, network, raiseDispute } from "./cash-out.js";
 import { countries, payoutDetails } from "./countries.js";
 import { explain } from "./messages.js";
@@ -12,23 +12,26 @@ const STEPS = [
   ["completed", "Paid", "Check your bank or wallet app."],
 ];
 
-// What this browser remembers, for each network. The open order stays until it's finished, so the user can
-// close the page and come back. Paid ones stay for 7 days, the time in which the user can report a problem.
-const store = (name, empty) => {
-  const key = `${name}-${network.chain.id}`;
-  return {
-    get: () => JSON.parse(localStorage.getItem(key)) ?? empty,
-    set: (value) => localStorage.setItem(key, JSON.stringify(value)),
-  };
-};
-const openOrder = store("cash-out", null);
-const paidOrders = store("paid-cash-outs", []);
+// The orders this browser remembers, for each network. An open one stays until it's finished, so the user can
+// close the page and come back. A paid one stays for 7 days, the time in which the user can report a problem.
+const KEY = `cash-outs-${network.chain.id}`;
 const WEEK = 7 * 24 * 60 * 60 * 1000;
+const saved = {
+  all: () => (JSON.parse(localStorage.getItem(KEY)) ?? []).filter(({ id, placedAt }) => !id || Date.now() - placedAt < WEEK),
+  // Other tabs may have saved orders too, so this changes one order and keeps the rest.
+  replace: (hash, order) => {
+    const others = saved.all().filter((o) => o.hash !== hash && o.hash !== order?.hash);
+    localStorage.setItem(KEY, JSON.stringify(order ? [order, ...others] : others));
+  },
+};
 
-const show = (amount, digits = 2) => Number(formatUnits(amount, 6)).toLocaleString(undefined, { maximumFractionDigits: digits });
+// Amounts have 6 decimals. Rounded down, so nobody sees more than they have or get.
+const show = (amount) => (Number(amount / 10_000n) / 100).toLocaleString(undefined, { maximumFractionDigits: 2 });
 
+// "20.5" and "20,5" both mean twenty and a half
 function toUsdc(text) {
-  return /^\d+(\.\d{1,6})?$/.test(text) ? parseUnits(text, 6) : 0n;
+  const number = text.replace(/,(\d{1,2})$/, ".$1");
+  return /^\d+(\.\d{1,6})?$/.test(number) ? parseUnits(number, 6) : 0n;
 }
 
 export default function App() {
@@ -37,8 +40,8 @@ export default function App() {
   const [amount, setAmount] = useState("20");
   const [values, setValues] = useState([]);
   const [quote, setQuote] = useState(null);
-  const [order, setOrder] = useState(openOrder.get);
-  const [paid, setPaid] = useState(paidOrders.get);
+  const [orders, setOrders] = useState(saved.all);
+  const [order, setOrder] = useState(null); // the one on the screen
   const [status, setStatus] = useState(null);
   const [round, setRound] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -67,6 +70,13 @@ export default function App() {
     };
   }, [user, currency, usdc, round]);
 
+  // Another tab can place or finish an order
+  useEffect(() => {
+    const reload = () => setOrders(saved.all());
+    addEventListener("storage", reload);
+    return () => removeEventListener("storage", reload);
+  }, []);
+
   async function run(action) {
     setBusy(true);
     setMessage("");
@@ -74,46 +84,61 @@ export default function App() {
       await action();
     } catch (error) {
       setMessage(explain(error));
-      if (["Order cancelled", "Order expired", "No order was placed"].includes(error.message)) close();
     }
     setBusy(false);
     setRound((n) => n + 1); // a new quote
   }
 
-  function close() {
-    openOrder.set(null);
-    setOrder(null);
-    setStatus(null);
+  function save(before, after) {
+    saved.replace(before?.hash, after);
+    setOrders(saved.all());
+    setOrder(after);
   }
 
-  const connect = () => run(async () => setWalletClient(await connectWallet()));
+  const connect = () =>
+    run(async () => {
+      const client = await connectWallet();
+      setWalletClient(client);
+      setOrder(saved.all().find((o) => !o.id && isAddressEqual(o.user, client.account.address)) ?? null);
+    });
 
-  // From a transaction the user signed to a paid order
+  // Sees an order through, and saves every step
   async function follow(cashOutOrFinish, placed) {
     const update = (news) => {
+      const before = placed;
       placed = { ...placed, ...news };
-      openOrder.set(placed);
-      setOrder(placed);
+      save(before, placed);
     };
     const onSent = (hash) => update({ hash });
     const onStatus = (now) => {
       if (!placed.found) update({ found: true }); // from here on, there's an order to look after
       setStatus(now);
     };
-    const { orderId } = await cashOutOrFinish({ walletClient, payoutDetails: placed.details, onSent, onStatus });
-    const { details, ...done } = { ...placed, id: orderId.toString() }; // the payout details aren't needed any more
-    const recent = [done, ...paidOrders.get()].filter(({ placedAt }) => Date.now() - placedAt < WEEK);
-    paidOrders.set(recent);
-    setPaid(recent);
-    openOrder.set(null);
-    setOrder(done);
+    try {
+      const { orderId } = await cashOutOrFinish({ walletClient, payoutDetails: placed.details, onSent, onStatus });
+      update({ id: orderId.toString(), details: undefined }); // the payout details aren't needed any more
+    } catch (error) {
+      if (["Order cancelled", "Order expired", "No order was placed"].includes(error.message)) drop(placed);
+      throw error;
+    }
+  }
+
+  function drop(placed) {
+    save(placed, null);
+    setStatus(null);
+  }
+
+  function open(another) {
+    setMessage("");
+    setStatus(null);
+    setOrder(another);
   }
 
   const start = () =>
     run(() => {
       const { userGets } = quote;
       const details = payoutDetails(currency, values);
-      const placed = { user, currency, usdc: amount, gets: show(userGets), details, placedAt: Date.now() };
+      const placed = { user, currency, usdc: formatUnits(usdc, 6), gets: show(userGets), details, placedAt: Date.now() };
       return follow((rest) => cashOut({ currency, usdc, userGets, ...rest }), placed);
     });
 
@@ -132,13 +157,11 @@ export default function App() {
     return (
       <Card>
         <p>Turn your USDC into money in your local bank or wallet app.</p>
-        {order && <p>You have a cash-out in progress. Connect your wallet to continue it.</p>}
+        {orders.some((o) => !o.id) && <p>You have a cash-out in progress. Connect the wallet you used to continue it.</p>}
         <button onClick={connect} disabled={busy}>Connect wallet</button>
         <Message text={message} />
       </Card>
     );
-
-  const isMine = (placed) => placed.user.toLowerCase() === user.toLowerCase();
 
   if (order) {
     const now = STEPS.findIndex(([name]) => name === status);
@@ -161,16 +184,17 @@ export default function App() {
         {status === "expired" && (
           <p>The merchant ran out of time, so this order gets cancelled and your USDC comes back. If your wallet asks you to confirm, that's the refund.</p>
         )}
-        {!isMine(order) && <p>This order belongs to another wallet: {order.user}. Switch to it, then reload this page.</p>}
-        {!done && !busy && isMine(order) && <button onClick={resume}>Continue</button>}
-        {!order.found && !busy && message && <button className="link" onClick={close}>Start over</button>}
-        {done && !busy && <button onClick={close}>Start another</button>}
+        {!done && !busy && <button onClick={resume}>Continue</button>}
+        {!order.found && !busy && message && <button className="link" onClick={() => drop(order)}>Start over</button>}
+        {order.found && !done && !busy && <button className="link" onClick={() => open(null)}>Back</button>}
+        {done && !busy && <button onClick={() => open(null)}>Start another</button>}
         {done && !busy && <button className="link" onClick={() => report(order)}>The money didn't arrive</button>}
         <Message text={message} />
       </Card>
     );
   }
 
+  const mine = orders.filter((o) => isAddressEqual(o.user, user));
   const tooMuch = quote && usdc > quote.limit;
   const tooLittle = quote && quote.balance < quote.userPays;
   return (
@@ -204,13 +228,13 @@ export default function App() {
             <>
               You get <b>{country.symbol} {show(quote.userGets)}</b>
               <br />
-              {quote.fee > 0n && <>Small-order fee: {show(quote.fee)} USDC. </>}
+              {quote.fee > 0n && <>Small-order fee: {formatUnits(quote.fee, 6)} USDC. </>}
               You have {show(quote.balance)} USDC. Limit per order: {show(quote.limit)} USDC.
             </>
           ) : usdc ? (
             "Getting the price…"
           ) : (
-            "Type an amount."
+            "Type an amount, such as 20 or 20.50."
           )}
         </p>
         {country.fields.map(({ label, example, optional }, i) => (
@@ -234,13 +258,17 @@ export default function App() {
         </button>
         <Message text={message} />
       </form>
-      {paid.some(isMine) && (
+      {mine.length > 0 && (
         <section>
-          <h2>Your last 7 days</h2>
-          {paid.filter(isMine).map((past) => (
-            <p key={past.id}>
+          <h2>Your cash-outs</h2>
+          {mine.map((past) => (
+            <p key={past.hash}>
               {new Date(past.placedAt).toLocaleString()}: {past.usdc} USDC, {countries[past.currency].symbol} {past.gets}
-              <button className="link" disabled={busy} onClick={() => report(past)}>The money didn't arrive</button>
+              {past.id ? (
+                <button className="link" disabled={busy} onClick={() => report(past)}>The money didn't arrive</button>
+              ) : (
+                <button className="link" disabled={busy} onClick={() => open(past)}>Not finished yet. Open it</button>
+              )}
             </p>
           ))}
         </section>

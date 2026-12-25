@@ -11,7 +11,8 @@ export async function connectWallet() {
   try {
     await switchNetwork();
   } catch (error) {
-    if (error.code !== 4902) throw error; // 4902: the wallet doesn't know this network yet
+    // 4902: the wallet doesn't know this network yet. Some mobile wallets put the code deeper inside.
+    if (error.code !== 4902 && error.data?.originalError?.code !== 4902) throw error;
     const { name, nativeCurrency, blockExplorers } = network.chain;
     await window.ethereum.request({
       method: "wallet_addEthereumChain",

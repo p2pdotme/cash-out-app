@@ -6,7 +6,8 @@
 // "clean" tidies what people type: 0412-123.45.67 becomes 04121234567. It never drops a letter or a digit.
 const noSeparators = (value) => value.replace(/[\s.()-]/g, "");
 const text = { check: (value) => value !== "" };
-const name = { check: (value) => /^[a-zà-ÿ][a-zà-ÿ .'-]+$/i.test(value) };
+const tidyName = (value) => value.normalize("NFC").replaceAll("’", "'"); // phones type a curly apostrophe
+const name = { clean: tidyName, check: (value) => /^[a-zà-ÿ][a-zà-ÿ .'-]+$/i.test(value) };
 const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 // The last digits of these numbers are worked out from the others, so most typing mistakes show up.
@@ -49,7 +50,8 @@ export const countries = {
         label: "CBU, CVU or alias",
         example: "juan.perez",
         clean: (value) => (/^[\d\s.-]+$/.test(value) ? noSeparators(value) : value),
-        check: (value) => (/^\d{22}$/.test(value) ? isCbu(value) : /^[a-z0-9._-]{6,20}$/i.test(value)),
+        // Digits only? Then it's a CBU or CVU, and never a tax number or one with digits missing.
+        check: (value) => (/^\d+$/.test(value) ? value.length === 22 && isCbu(value) : /^[a-z0-9._-]{6,20}$/i.test(value)),
       },
     ],
   },
@@ -120,7 +122,12 @@ export const countries = {
     fields: [
       { label: "Account number", example: "0123456789", clean: noSeparators, check: (value) => /^\d{10}$/.test(value) },
       { label: "Bank", example: "GTBank", ...text },
-      { label: "Account holder", example: "Ada Obi", check: (value) => /^[a-z][a-z .'-]+$/i.test(value) },
+      {
+        label: "Account holder",
+        example: "Ada Obi",
+        clean: (value) => tidyName(value).normalize("NFD").replace(/\p{M}/gu, ""), // Adé becomes Ade
+        check: (value) => /^[a-z][a-z .'-]+$/i.test(value),
+      },
     ],
   },
 };

@@ -213,8 +213,11 @@ async function write(walletClient, request) {
 }
 
 async function send(walletClient, request) {
-  const receipt = await publicClient.waitForTransactionReceipt({ hash: await write(walletClient, request) });
-  if (receipt.status !== "success") throw new Error("The transaction failed");
+  const hash = await write(walletClient, request);
+  let dropped = false; // the user cancelled it in their wallet while it was waiting
+  const onReplaced = ({ reason }) => (dropped = reason !== "repriced");
+  const receipt = await publicClient.waitForTransactionReceipt({ hash, onReplaced });
+  if (dropped || receipt.status !== "success") throw new Error("The transaction failed");
   return receipt;
 }
 
